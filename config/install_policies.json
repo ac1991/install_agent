@@ -1,0 +1,27 @@
+{
+  "version": "1.0",
+  "default_policy": {
+    "hash_required": false,
+    "signature_required": false
+  },
+  "environments": {
+    "default": {
+      "default_policy": {
+        "hash_required": false,
+        "signature_required": false
+      },
+      "apps": {
+        "nodejs": {
+          "hash_required": false,
+          "signature_required": false,
+          "rollout_percent": 100
+        },
+        "git": {
+          "hash_required": false,
+          "signature_required": false,
+          "rollout_percent": 100
+        }
+      }
+    }
+  }
+}
