@@ -2,8 +2,10 @@ import os
 import urllib.request
 import hashlib
 import subprocess
+import tempfile
 from typing import Tuple, Optional, Dict, List
 from tools.package_locator import PackageLocator
+from tools.package_providers import ProviderRegistry
 from tools.runtime_standards import AgentExecutionResult, ErrorCodes, log_event
 from tools.system_utils import LocalCommandExecutor, UACInstaller
 from agents.checker_agent import CheckerAgent
@@ -13,43 +15,23 @@ class InstallerAgent:
     【专职 Agent 1】：负责处理与“下载”和“安装”相关的一切杂活。
     集成自动验证逻辑，确保安装确实成功。
     """
-    def __init__(self, checker: CheckerAgent, llm_parser=None):
-        """初始化装包Agent，注入定位器、安装器和审查器。"""
-        self.locator = PackageLocator()
+    def __init__(self, checker: CheckerAgent, llm_parser=None, registry: ProviderRegistry = None):
+        self.locator = PackageLocator(registry=registry)
+        self.registry = registry or ProviderRegistry.create_default()
         self.installer = UACInstaller()
         self.executor = LocalCommandExecutor()
         self.checker = checker
         self.llm_parser = llm_parser
         
     def uninstall(self, app_name: str, task_id: str = None) -> AgentExecutionResult:
-        """执行卸载任务。优先使用 winget uninstall。"""
+        """执行卸载，按优先级尝试各包管理器。"""
         log_event("InstallerAgent", "uninstall_request_received", task_id=task_id, app_name=app_name)
-        
-        # 针对 npm 等包管理器的特殊处理
-        app_name_lower = app_name.lower()
-        if app_name_lower == "openclaw":
-            cmd = "npm uninstall -g openclaw"
-            res = self.executor.run_command(cmd)
-            if res.success:
-                log_event("InstallerAgent", "uninstall_succeeded", task_id=task_id, app_name=app_name, method="npm")
-                return AgentExecutionResult(ok=True, code="UNINSTALL_SUCCESS", message="成功通过 npm 卸载了 OpenClaw")
-            else:
-                return AgentExecutionResult(ok=False, code="UNINSTALL_FAILED", message=f"npm 卸载失败: {res.stderr}")
-
-        # 通用应用使用 winget
-        cmd = f"winget uninstall --name \"{app_name}\" --silent --accept-source-agreements"
-        res = self.executor.run_command(cmd)
-        
-        if res.success or "成功" in str(res.stdout) or "Successfully" in str(res.stdout):
-            log_event("InstallerAgent", "uninstall_succeeded", task_id=task_id, app_name=app_name, method="winget")
-            return AgentExecutionResult(ok=True, code="UNINSTALL_SUCCESS", message=f"成功通过 Winget 卸载了 {app_name}")
-        elif "未找到与输入条件匹配的" in str(res.stdout) or "No installed package found" in str(res.stdout):
-            # 软件本来就没装
-            log_event("InstallerAgent", "uninstall_skipped", task_id=task_id, app_name=app_name, reason="not_installed")
-            return AgentExecutionResult(ok=True, code="UNINSTALL_SKIPPED", message=f"未在系统中找到 {app_name}，无需卸载")
+        result = self.registry.uninstall_with_fallback(app_name, task_id=task_id)
+        if result.ok:
+            log_event("InstallerAgent", "uninstall_succeeded", task_id=task_id, app_name=app_name)
         else:
-            log_event("InstallerAgent", "uninstall_failed", task_id=task_id, app_name=app_name, error=res.stderr or str(res.stdout))
-            return AgentExecutionResult(ok=False, code="UNINSTALL_FAILED", message=f"卸载失败: {res.stderr or res.stdout}")
+            log_event("InstallerAgent", "uninstall_failed", task_id=task_id, app_name=app_name, error=result.message)
+        return result
 
     def execute(self, app_name: str, task_id: str = None) -> AgentExecutionResult:
         """执行安装任务，并在完成后进行闭环验证。"""
@@ -58,33 +40,38 @@ class InstallerAgent:
         # 预检已在 OrchestratorAgent 中全局处理，这里只需专注执行
         pkg_info = self.locator.find_package_info(app_name)
         if not pkg_info:
-            fallback_result = self._install_by_fallback_strategy(app_name, task_id=task_id)
-            if fallback_result is not None:
-                if fallback_result.ok:
-                    return fallback_result
-                log_event("InstallerAgent", "fallback_install_failed", task_id=task_id, app_name=app_name, message=fallback_result.to_message())
+            # 本地清单和 Winget 都未命中，直接尝试所有包管理器
+            log_event("InstallerAgent", "fallback_install_started", task_id=task_id, app_name=app_name, strategy="provider_registry")
+            result = self._install_via_providers(app_name, task_id=task_id)
+            if result.ok:
+                return result
             retry_pkg_info, retry_app_name, retry_reasons = self._resolve_package_with_intelligence(app_name, task_id=task_id)
             if retry_pkg_info:
+                if retry_pkg_info.get("type") == "provider":
+                    result = self._install_via_providers(retry_app_name, task_id=task_id)
+                    if result.ok:
+                        return result
+                    return AgentExecutionResult(ok=False, code=result.code,
+                        message=f"{result.message}；LLM/搜索重试后提供方安装仍失败")
                 retry_result = self._execute_with_package(retry_app_name, retry_pkg_info, task_id=task_id)
                 if retry_result.ok:
                     return retry_result
-                retry_message = f"{retry_result.message}；重试链路: {'；'.join(retry_reasons) if retry_reasons else 'LLM/搜索重试触发'}"
-                return AgentExecutionResult(ok=False, code=retry_result.code, message=retry_message)
-            failure_reasons = []
-            if fallback_result is not None and not fallback_result.ok:
-                failure_reasons.append(f"包管理器回退失败: {fallback_result.message}")
+                return AgentExecutionResult(ok=False, code=retry_result.code,
+                    message=f"{retry_result.message}；重试链路: {'；'.join(retry_reasons) if retry_reasons else 'LLM/搜索重试触发'}")
+            failure_reasons = [f"包管理器回退失败: {result.message}"] if not result.ok else []
             failure_reasons.extend(retry_reasons)
-            if fallback_result is not None and not fallback_result.ok:
-                return AgentExecutionResult(
-                    ok=False,
-                    code=fallback_result.code,
-                    message=f"{fallback_result.message}；LLM/搜索重试失败: {'；'.join(retry_reasons) if retry_reasons else '未获得替代安装源'}"
-                )
             return AgentExecutionResult(
                 ok=False,
                 code=ErrorCodes.INSTALLER_PACKAGE_NOT_FOUND,
-                message=f"未能找到下载链接。{';'.join(failure_reasons) if failure_reasons else '无可用安装源'}"
+                message=f"未能找到安装源。{'；'.join(failure_reasons) if failure_reasons else '无可用安装源'}"
             )
+
+        # 如果是 provider 类型的包（无需下载URL），直接走 provider 安装
+        if pkg_info.get("type") == "provider":
+            provider_name = pkg_info.get("provider", "")
+            provider_app = pkg_info.get("app_name", app_name)
+            log_event("InstallerAgent", "provider_install_route", task_id=task_id, provider=provider_name, app_name=provider_app)
+            return self._install_via_providers(provider_app, task_id=task_id)
 
         primary_result = self._execute_with_package(app_name, pkg_info, task_id=task_id)
         if primary_result.ok:
@@ -115,50 +102,58 @@ class InstallerAgent:
         )
 
     def _execute_with_package(self, app_name: str, pkg_info: Dict, task_id: str = None) -> AgentExecutionResult:
-        """基于已解析安装包信息执行下载、安装与验证。"""
-        save_path = os.path.join(os.getcwd(), f"{app_name}_installer.{pkg_info.get('type', 'exe')}")
+        """基于已解析安装包信息执行下载、安装与验证，完成后自动清理临时文件。"""
         pkg_url = pkg_info.get("url")
         if not pkg_url:
             return AgentExecutionResult(ok=False, code=ErrorCodes.INSTALLER_PACKAGE_URL_MISSING, message="安装包信息缺少下载地址")
 
-        downloaded, download_msg = self._download_installer(pkg_url, save_path)
-        if not downloaded:
-            return AgentExecutionResult(ok=False, code=ErrorCodes.INSTALLER_DOWNLOAD_FAILED, message=download_msg)
+        ext = pkg_info.get('type', 'exe')
+        save_path = os.path.join(tempfile.gettempdir(), f"{app_name}_installer.{ext}")
+        try:
+            downloaded, download_msg = self._download_installer(pkg_url, save_path)
+            if not downloaded:
+                return AgentExecutionResult(ok=False, code=ErrorCodes.INSTALLER_DOWNLOAD_FAILED, message=download_msg)
 
-        log_event("InstallerAgent", "installer_downloaded", task_id=task_id, save_path=save_path)
-        hash_ok, hash_msg, hash_code = self._verify_installer_hash(
-            save_path=save_path,
-            expected_sha256=pkg_info.get("sha256"),
-            hash_required=bool(pkg_info.get("hash_required", False))
-        )
-        if not hash_ok:
-            return AgentExecutionResult(ok=False, code=hash_code, message=hash_msg)
-        log_event("InstallerAgent", "installer_hash_verified", task_id=task_id, save_path=save_path)
-        sign_ok, sign_msg, sign_code = self._verify_installer_signature(
-            save_path=save_path,
-            signature_required=bool(pkg_info.get("signature_required", False))
-        )
-        if not sign_ok:
-            return AgentExecutionResult(ok=False, code=sign_code, message=sign_msg)
-        log_event("InstallerAgent", "installer_signature_verified", task_id=task_id, save_path=save_path)
-        log_event("InstallerAgent", "installer_execution_started", task_id=task_id, save_path=save_path)
-        install_result = self.installer.install(save_path, pkg_info.get("silent_args", []))
-        if not install_result.success:
+            log_event("InstallerAgent", "installer_downloaded", task_id=task_id, save_path=save_path)
+            hash_ok, hash_msg, hash_code = self._verify_installer_hash(
+                save_path=save_path,
+                expected_sha256=pkg_info.get("sha256"),
+                hash_required=bool(pkg_info.get("hash_required", False))
+            )
+            if not hash_ok:
+                return AgentExecutionResult(ok=False, code=hash_code, message=hash_msg)
+            log_event("InstallerAgent", "installer_hash_verified", task_id=task_id, save_path=save_path)
+            sign_ok, sign_msg, sign_code = self._verify_installer_signature(
+                save_path=save_path,
+                signature_required=bool(pkg_info.get("signature_required", False))
+            )
+            if not sign_ok:
+                return AgentExecutionResult(ok=False, code=sign_code, message=sign_msg)
+            log_event("InstallerAgent", "installer_signature_verified", task_id=task_id, save_path=save_path)
+            log_event("InstallerAgent", "installer_execution_started", task_id=task_id, save_path=save_path)
+            install_result = self.installer.install(save_path, pkg_info.get("silent_args", []))
+            if not install_result.success:
+                return AgentExecutionResult(
+                    ok=False,
+                    code=ErrorCodes.INSTALLER_EXECUTION_FAILED,
+                    message=f"安装执行失败: {install_result.message} (code={install_result.returncode})"
+                )
+
+            verify_result = self.checker.verify_installation(app_name)
+            if verify_result.ok:
+                return AgentExecutionResult(ok=True, code=ErrorCodes.INSTALLER_VERIFIED, message="安装成功并通过注册表验证")
+
             return AgentExecutionResult(
                 ok=False,
-                code=ErrorCodes.INSTALLER_EXECUTION_FAILED,
-                message=f"安装执行失败: {install_result.message} (code={install_result.returncode})"
+                code=ErrorCodes.INSTALLER_VERIFY_FAILED,
+                message="安装程序已执行，但在系统中未发现对应注册表记录，可能安装失败或被拦截"
             )
-        
-        verify_result = self.checker.verify_installation(app_name)
-        if verify_result.ok:
-            return AgentExecutionResult(ok=True, code=ErrorCodes.INSTALLER_VERIFIED, message="安装成功并通过注册表验证")
-
-        return AgentExecutionResult(
-            ok=False,
-            code=ErrorCodes.INSTALLER_VERIFY_FAILED,
-            message="安装程序已执行，但在系统中未发现对应注册表记录，可能安装失败或被拦截"
-        )
+        finally:
+            if os.path.exists(save_path):
+                try:
+                    os.remove(save_path)
+                except OSError:
+                    pass
 
     def _resolve_package_with_intelligence(self, app_name: str, task_id: str = None) -> Tuple[Optional[Dict], str, List[str]]:
         """通过 LLM 与搜索能力重试解析安装包信息。"""
@@ -206,38 +201,10 @@ class InstallerAgent:
         except Exception as e:
             return False, f"下载异常: {e}"
 
-    def _install_by_fallback_strategy(self, app_name: str, task_id: str = None) -> AgentExecutionResult:
-        """安装包定位失败时按应用策略回退安装。未命中策略返回 None。"""
-        app_name_lower = app_name.lower()
-        strategy_map = {
-            "openclaw": {
-                "install_cmd": "npm install -g openclaw@latest --registry=https://registry.npmmirror.com",
-                "verify_cmd": "openclaw --version"
-            }
-        }
-        strategy = strategy_map.get(app_name_lower)
-        if not strategy:
-            return None
-
-        log_event("InstallerAgent", "fallback_install_started", task_id=task_id, app_name=app_name, strategy="package_manager")
-        install_result = self.executor.run_command(strategy["install_cmd"])
-        if not install_result.success:
-            return AgentExecutionResult(
-                ok=False,
-                code=ErrorCodes.INSTALLER_PACKAGE_MANAGER_FAILED,
-                message=f"回退安装失败: {install_result.stderr or install_result.stdout}"
-            )
-
-        verify_result = self.executor.run_command(strategy["verify_cmd"])
-        if not verify_result.success:
-            return AgentExecutionResult(
-                ok=False,
-                code=ErrorCodes.INSTALLER_PACKAGE_MANAGER_VERIFY_FAILED,
-                message=f"回退安装后验证失败: {verify_result.stderr or verify_result.stdout}"
-            )
-
-        log_event("InstallerAgent", "fallback_install_succeeded", task_id=task_id, app_name=app_name, strategy="package_manager")
-        return AgentExecutionResult(ok=True, code=ErrorCodes.INSTALLER_VERIFIED, message="已通过包管理器回退安装并验证成功")
+    def _install_via_providers(self, app_name: str, task_id: str = None) -> AgentExecutionResult:
+        """通过包管理器注册表按优先级尝试安装。"""
+        log_event("InstallerAgent", "fallback_install_started", task_id=task_id, app_name=app_name, strategy="provider_registry")
+        return self.registry.install_with_fallback(app_name, task_id=task_id)
 
     def _verify_installer_hash(self, save_path: str, expected_sha256: str = None, hash_required: bool = False) -> Tuple[bool, str, str]:
         """校验安装包 SHA256，支持按策略要求强制校验。"""

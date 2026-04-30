@@ -1,7 +1,9 @@
 import json
 import os
 import re
+import time
 import urllib.request
+import urllib.error
 from typing import Optional, Dict, Tuple
 from tools.runtime_standards import log_event
 
@@ -67,7 +69,36 @@ class LLMParser:
         import platform
         os_name = platform.system()
         
-        system_prompt = f"你是安装任务高级规划师。当前用户的操作系统是 {os_name}。你需要解析用户意图，并规划出执行步骤。仅输出 JSON，不要输出任何解释。JSON 必须包含 action, app_name, env_path, verify_cmd(一个用于在终端验证该软件是否安装成功的命令，如 'node -v'，如果没有合适的则留空) 以及 steps(列表，每个元素包含 step_name, agent, command_or_action)。action 仅允许 config_only/install_only/install_and_config/uninstall_only。\n注意：步骤的 agent 字段必须且只能是以下三个之一：'CheckerAgent', 'InstallerAgent', 'EnvConfigAgent'。"
+        system_prompt = (
+            f"你是安装任务高级规划师。当前用户操作系统是 {os_name}。\n"
+            "\n"
+            "## 你的任务\n"
+            "解析用户意图，规划出执行步骤。仅输出 JSON，不要输出任何解释。\n"
+            "\n"
+            "## JSON 结构\n"
+            '{{"action":"install_only|install_and_config|config_only|uninstall_only",'
+            '"app_name":"软件名","env_path":"","verify_cmd":"验证命令如node -v",'
+            '"steps":[{{"step_name":"步骤描述","agent":"CheckerAgent|InstallerAgent|EnvConfigAgent","command_or_action":"具体命令"}}]}}\n'
+            "\n"
+            "## Agent 能力说明\n"
+            "- CheckerAgent: 检查软件是否已安装、版本是否满足要求。命令示例: git --version, node -v\n"
+            "- InstallerAgent: 通过包管理器(Winget/Chocolatey/Scoop/npm/pip)安装软件，或从URL下载安装包\n"
+            "- EnvConfigAgent: 配置环境变量 PATH\n"
+            "\n"
+            "## 拼写纠错\n"
+            "用户可能拼错软件名。你必须自动纠正常见拼写错误：\n"
+            "- 重复字母: hermess→hermes, nodee→node, vscodde→vscode\n"
+            "- 连字符: hermess-agent→hermes-agent, visual-studio-code→vscode\n"
+            "- 大小写: 统一转为小写或用标准名\n"
+            "- 根据上下文推断：如果搜索结果显示'未找到'但某相似名存在，在 app_name 中使用纠正后的名称\n"
+            "\n"
+            "## 规划原则\n"
+            "1. 第一步必须用 CheckerAgent 检查软件是否已安装\n"
+            "2. 如果已安装则跳过安装步骤，直接进入配置(如有需要)\n"
+            "3. InstallerAgent 的命令应使用 winget/choco/scoop/npm/pip 等包管理器\n"
+            "4. 如果外部搜索结果显示该软件不是标准包，且重试多次仍失败，应返回 action='config_only' 而非盲目重试安装\n"
+            "5. 步骤不要超过 3 个，保持简洁"
+        )
         
         if memory_context:
             prefs = memory_context.get("preferences", {})
@@ -99,41 +130,52 @@ class LLMParser:
             },
             method="POST"
         )
-        try:
-            log_event("LLMParser", "llm_api_called", provider="minimax", api_url=self.api_url, model=self.model)
-            with urllib.request.urlopen(request, timeout=self.timeout_sec) as response:
-                body = response.read().decode("utf-8")
-            result = json.loads(body)
-            content_blocks = result.get("content", [])
-            content = ""
-            for block in content_blocks:
-                if block.get("type") == "text":
-                    content = block.get("text", "")
-                    break
-            parsed_json = self._extract_json_object(content)
-            log_event("LLMParser", "llm_api_response", provider="minimax", raw_content=content, parsed_json=parsed_json)
-            if not parsed_json:
-                return None, "invalid_json_output"
-            action = parsed_json.get("action")
-            app_name = parsed_json.get("app_name")
-            if action not in {"config_only", "install_only", "install_and_config", "uninstall_only"} or not app_name:
-                return None, "invalid_schema"
-            if "verify_cmd" not in parsed_json:
-                parsed_json["verify_cmd"] = ""
-            return {
-                "action": parsed_json.get("action"),
-                "app_name": parsed_json.get("app_name"),
-                "env_path": parsed_json.get("env_path", ""),
-                "verify_cmd": parsed_json.get("verify_cmd", ""),
-                "steps": parsed_json.get("steps", [])
-            }, "ok"
-        except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8")
-            log_event("LLMParser", "llm_api_failed", provider="minimax", error=str(e), detail=error_body)
-            return None, "request_failed"
-        except Exception as e:
-            log_event("LLMParser", "llm_api_failed", provider="minimax", error=str(e))
-            return None, "request_failed"
+        last_error = None
+        for attempt in range(3):
+            try:
+                log_event("LLMParser", "llm_api_called", provider="minimax", api_url=self.api_url, model=self.model, attempt=attempt + 1)
+                with urllib.request.urlopen(request, timeout=self.timeout_sec) as response:
+                    body = response.read().decode("utf-8")
+                result = json.loads(body)
+                content_blocks = result.get("content", [])
+                content = ""
+                for block in content_blocks:
+                    if block.get("type") == "text":
+                        content = block.get("text", "")
+                        break
+                parsed_json = self._extract_json_object(content)
+                log_event("LLMParser", "llm_api_response", provider="minimax", raw_content=content, parsed_json=parsed_json)
+                if not parsed_json:
+                    return None, "invalid_json_output"
+                action = parsed_json.get("action")
+                app_name = parsed_json.get("app_name")
+                if action not in {"config_only", "install_only", "install_and_config", "uninstall_only"} or not app_name:
+                    return None, "invalid_schema"
+                if "verify_cmd" not in parsed_json:
+                    parsed_json["verify_cmd"] = ""
+                return {
+                    "action": parsed_json.get("action"),
+                    "app_name": parsed_json.get("app_name"),
+                    "env_path": parsed_json.get("env_path", ""),
+                    "verify_cmd": parsed_json.get("verify_cmd", ""),
+                    "steps": parsed_json.get("steps", [])
+                }, "ok"
+            except urllib.error.HTTPError as e:
+                error_body = e.read().decode("utf-8")
+                log_event("LLMParser", "llm_api_failed", provider="minimax", error=str(e), detail=error_body)
+                return None, "request_failed"
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last_error = e
+                if attempt < 2:
+                    delay = (attempt + 1) * 1.0
+                    log_event("LLMParser", "llm_api_retry", provider="minimax", attempt=attempt + 1, delay=delay)
+                    time.sleep(delay)
+            except Exception as e:
+                log_event("LLMParser", "llm_api_failed", provider="minimax", error=str(e))
+                return None, "request_failed"
+
+        log_event("LLMParser", "llm_api_failed", provider="minimax", error=str(last_error))
+        return None, "request_failed"
 
     def _extract_json_object(self, text: str) -> Optional[Dict]:
         """从模型文本中提取第一个 JSON 对象。"""

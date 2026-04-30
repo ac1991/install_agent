@@ -11,30 +11,54 @@ class SearchAgent:
     def __init__(self):
         pass
 
+    def _normalize_name(self, app_name: str) -> str:
+        """拼写容错：去除指令词、重复字母、多余连字符。"""
+        import re
+        name = app_name.strip()
+        for word in ["安装", "请", "帮我", "一下", "卸载", "配置"]:
+            name = name.replace(word, "")
+        name = name.strip()
+        # 修复重复字母 (3+ → 2)
+        name = re.sub(r'(.)\1{2,}', r'\1\1', name)
+        # 多个连字符合一
+        name = re.sub(r'-{2,}', '-', name)
+        return name
+
+    def _dedupe_name(self, name: str) -> str:
+        """去重版本：连续重复字母缩为1个（用于生成搜索候选）。"""
+        import re
+        return re.sub(r'(.)\1+', r'\1', name)
+
     def search_app_info(self, app_name: str) -> Optional[Dict]:
-        """
-        综合搜索：先尝试 Winget，如果失败则尝试 Web 搜索（通过 Bing）。
-        """
-        print(f"  [搜索干员] 正在寻找 '{app_name}' 的官方安装信息...")
-        
-        # 1. Winget 搜索
-        winget_info = self._search_via_winget(app_name)
-        if winget_info:
-            print(f"  [搜索干员] 从 Winget 成功获取到 '{app_name}' 的安装指引。")
-            return {
-                "source": "winget",
-                "raw_info": winget_info
-            }
-            
-        # 2. Web 搜索 (当 Winget 搜不到时，可能是别名或新软件，去网上搜一下)
-        print(f"  [搜索干员] Winget 未找到 '{app_name}'，正在尝试 Web 搜索...")
-        web_info = self._search_via_web(app_name)
-        if web_info:
-            print(f"  [搜索干员] 从 Web 搜索到了关于 '{app_name}' 的线索。")
-            return {
-                "source": "web",
-                "raw_info": web_info
-            }
+        """综合搜索，支持拼写容错。"""
+        normalized = self._normalize_name(app_name)
+        deduped = self._dedupe_name(normalized)
+        candidates = [app_name]
+        if normalized not in candidates:
+            candidates.append(normalized)
+        if deduped not in candidates:
+            print(f"  [搜索干员] 检测到可能拼写错误，尝试: '{deduped}'")
+            candidates.append(deduped)
+
+        for candidate in candidates:
+            print(f"  [搜索干员] 正在寻找 '{candidate}' 的官方安装信息...")
+
+            winget_info = self._search_via_winget(candidate)
+            if winget_info:
+                print(f"  [搜索干员] 从 Winget 成功获取到 '{candidate}' 的安装指引。")
+                return {
+                    "source": "winget",
+                    "raw_info": winget_info
+                }
+
+            print(f"  [搜索干员] Winget 未找到 '{candidate}'，正在尝试 Web 搜索...")
+            web_info = self._search_via_web(candidate)
+            if web_info:
+                print(f"  [搜索干员] 从 Web 搜索到了关于 '{candidate}' 的线索。")
+                return {
+                    "source": "web",
+                    "raw_info": web_info
+                }
 
         print(f"  [搜索干员] 未找到明确匹配，建议结合大模型先验知识。")
         return None

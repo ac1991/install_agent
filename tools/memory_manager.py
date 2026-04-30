@@ -80,45 +80,41 @@ class ShortTermMemory:
 class LongTermMemory:
     """
     长期记忆管理器，负责持久化存储用户偏好与历史经验。
-    基于本地 JSONL 文件实现。
+    基于本地 JSONL 文件实现，首次加载后在内存中缓存，避免重复 I/O。
     """
     def __init__(self, db_path: str = "logs/long_term_memory.jsonl"):
-        """
-        初始化长期记忆管理器。
-        :param db_path: 持久化存储路径
-        """
         self.db_path = db_path
-        # 确保日志目录存在
         os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
+        self._cache: Dict[str, List[MemoryItem]] = {}
+        self._loaded = False
 
-    def _read_all(self) -> List[MemoryItem]:
-        """内部方法：读取所有的持久化记忆"""
-        items = []
+    def _ensure_loaded(self) -> None:
+        """首次调用时从文件加载全部记忆到内存缓存。"""
+        if self._loaded:
+            return
+        self._loaded = True
         if not os.path.exists(self.db_path):
-            return items
+            return
         with open(self.db_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
-                if line:
-                    try:
-                        data = json.loads(line)
-                        items.append(MemoryItem.from_dict(data))
-                    except json.JSONDecodeError:
-                        continue
-        return items
+                if not line:
+                    continue
+                try:
+                    item = MemoryItem.from_dict(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+                self._cache.setdefault(item.memory_type, []).append(item)
 
     def _append_memory(self, memory_item: MemoryItem) -> None:
-        """内部方法：将单条记忆追加到文件"""
+        """追加一条记忆到文件并同步写入缓存。"""
+        self._ensure_loaded()
+        self._cache.setdefault(memory_item.memory_type, []).append(memory_item)
         with open(self.db_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(memory_item.to_dict(), ensure_ascii=False) + "\n")
 
     def add_experience(self, app_name: str, successful_steps: List[Dict[str, Any]], task_id: Optional[str] = None) -> None:
-        """
-        记录一次成功的安装经验，供未来参考。
-        :param app_name: 软件名称，如 "mysql"
-        :param successful_steps: 导致成功的步骤列表
-        :param task_id: 关联任务ID
-        """
+        """记录一次成功的安装经验，供未来参考。"""
         content = {
             "app_name": app_name.lower(),
             "successful_steps": successful_steps
@@ -132,32 +128,22 @@ class LongTermMemory:
         self._append_memory(item)
 
     def get_preferences(self) -> Dict[str, Any]:
-        """
-        获取所有的用户偏好设置。
-        :return: 用户偏好字典
-        """
-        items = self._read_all()
+        """获取所有的用户偏好设置。"""
+        self._ensure_loaded()
         prefs = {}
-        for item in items:
-            if item.memory_type == "preference":
-                # 合并偏好，后出现的覆盖先出现的
-                prefs.update(item.content)
+        for item in self._cache.get("preference", []):
+            prefs.update(item.content)
         return prefs
 
     def retrieve_experience(self, app_name: str) -> Optional[Dict[str, Any]]:
-        """
-        检索特定软件的历史安装经验。
-        :param app_name: 软件名称
-        :return: 历史经验数据，如果没有则返回 None
-        """
-        items = self._read_all()
-        # 获取最新的一条经验
+        """检索特定软件的历史安装经验（取最新一条）。"""
+        self._ensure_loaded()
         app_name_lower = app_name.lower()
-        latest_experience = None
-        for item in items:
-            if item.memory_type == "experience" and item.content.get("app_name") == app_name_lower:
-                latest_experience = item.content
-        return latest_experience
+        latest = None
+        for item in self._cache.get("experience", []):
+            if item.content.get("app_name") == app_name_lower:
+                latest = item.content
+        return latest
 
 class MemoryManager:
     """

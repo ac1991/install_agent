@@ -2,6 +2,7 @@ import subprocess
 import re
 from typing import List, Optional, Dict
 from tools.policy_store import InstallPolicyStore
+from tools.package_providers import ProviderRegistry
 
 class DependencyKnowledgeBase:
     """
@@ -58,10 +59,10 @@ class DependencyKnowledgeBase:
 
 
 class PackageLocator:
-    """安装包定位器 (Winget / 本地清单)"""
-    def __init__(self, policy_store: InstallPolicyStore = None):
-        """初始化安装包定位器并注入策略中心。"""
+    """安装包定位器 (本地清单 / Winget / 多 Provider)"""
+    def __init__(self, policy_store: InstallPolicyStore = None, registry: ProviderRegistry = None):
         self.policy_store = policy_store or InstallPolicyStore()
+        self.registry = registry or ProviderRegistry.create_default()
         self.local_manifest = {
             "nodejs": {"url": "https://nodejs.org/dist/v18.17.0/node-v18.17.0-x64.msi", "silent_args": ["/qn"], "type": "msi"},
             "git": {"url": "https://github.com/git-for-windows/git/releases/download/v2.41.0/Git-2.41.0-64-bit.exe", "silent_args": ["/VERYSILENT"], "type": "exe"}
@@ -87,7 +88,7 @@ class PackageLocator:
         return self._apply_policy_overrides(app_name_lower, pkg_info)
 
     def search_package_info(self, app_name: str) -> Optional[Dict]:
-        """通过别名与 Winget 二次检索安装包信息。"""
+        """通过别名、Winget、多 Provider 二次检索安装包信息。"""
         normalized = app_name.strip().lower()
         candidate_names = [app_name]
         alias_name = self.search_aliases.get(normalized)
@@ -101,6 +102,19 @@ class PackageLocator:
             pkg_info = self._search_via_winget(candidate)
             if pkg_info:
                 return self._apply_policy_overrides(candidate_lower, pkg_info)
+
+        # 本地清单和 Winget 都未命中，尝试其他包管理器
+        provider_results = self.registry.search_all(app_name)
+        if provider_results:
+            best = provider_results[0]
+            return {
+                "url": None,
+                "type": "provider",
+                "silent_args": [],
+                "provider": best["provider"],
+                "app_name": best["app_name"],
+                "install_cmd": best.get("install_cmd", "")
+            }
         return None
 
     def _search_via_winget(self, app_name: str) -> Optional[Dict]:

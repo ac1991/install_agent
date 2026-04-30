@@ -23,26 +23,32 @@ class InstallExecutionResult:
 
 class LocalCommandExecutor:
     """本地命令执行器，用于检测环境"""
-    def run_command(self, cmd: Union[str, Sequence[str]], timeout: int = 180) -> CommandResult:
-        """安全执行本地命令，返回结构化结果。"""
+    def run_command(self, cmd: Union[str, Sequence[str]], timeout: int = 180, use_shell: bool = False) -> CommandResult:
+        """安全执行本地命令，返回结构化结果。
+
+        use_shell 默认关闭以防御命令注入。仅当命令确实需要 shell 特性
+        （如管道、cmd.exe 内置命令 where）时才显式传递 use_shell=True。
+        """
         try:
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            command = self._normalize_command(cmd)
-            
-            # 使用 shell=True 来支持带管道、重定向、或者 winget 等环境变量命令，并解决 gbk 解码错误
+
+            if use_shell:
+                exec_cmd = cmd if isinstance(cmd, str) else " ".join(shlex.quote(str(a)) for a in cmd)
+            else:
+                exec_cmd = self._normalize_command(cmd)
+
             result = subprocess.run(
-                cmd if isinstance(cmd, str) else " ".join(command), 
-                shell=True, 
-                capture_output=True, 
+                exec_cmd,
+                shell=use_shell,
+                capture_output=True,
                 startupinfo=startupinfo,
                 timeout=timeout
             )
-            
-            # 兼容终端的各种编码
+
             stdout_str = result.stdout.decode('utf-8', errors='ignore').strip() if result.stdout else ""
             stderr_str = result.stderr.decode('utf-8', errors='ignore').strip() if result.stderr else ""
-            
+
             return CommandResult(
                 success=result.returncode == 0,
                 stdout=stdout_str,
@@ -69,17 +75,43 @@ class LocalCommandExecutor:
 
 class UACInstaller:
     """底层安装器 (含 UAC 提权)"""
+
+    _ALLOWED_EXTENSIONS = frozenset({'.exe', '.msi', '.bat', '.cmd', '.ps1'})
+    _BLOCKED_ARG_CHARS = frozenset({'&', '|', ';', '`', '$', '\n', '\r'})
+
+    @staticmethod
+    def _validate_install_args(file_path: str, silent_args: List[str]) -> Optional[str]:
+        """校验安装路径与参数，返回 None 表示通过，否则返回错误信息。"""
+        resolved = os.path.abspath(file_path)
+        if not os.path.isfile(resolved):
+            return f"安装包文件不存在: {resolved}"
+
+        ext = os.path.splitext(resolved)[1].lower()
+        if ext not in UACInstaller._ALLOWED_EXTENSIONS:
+            return f"不允许的安装包类型: {ext}"
+
+        for arg in silent_args:
+            if any(ch in arg for ch in UACInstaller._BLOCKED_ARG_CHARS):
+                return f"安装参数包含非法字符: {arg}"
+        return None
+
     def install(self, file_path: str, silent_args: List[str]) -> InstallExecutionResult:
         """执行提权安装并返回结构化结果。"""
+        err = self._validate_install_args(file_path, silent_args)
+        if err:
+            return InstallExecutionResult(success=False, returncode=-1, message=err)
+
+        resolved = os.path.abspath(file_path)
+
         if not ctypes.windll.shell32.IsUserAnAdmin():
-            args_str = " ".join(silent_args)
-            result = ctypes.windll.shell32.ShellExecuteW(None, "runas", file_path, args_str, None, 1)
+            args_str = " ".join(shlex.quote(str(a)) for a in silent_args)
+            result = ctypes.windll.shell32.ShellExecuteW(None, "runas", resolved, args_str, None, 1)
             if result > 32:
                 return InstallExecutionResult(success=True, returncode=0, message="已触发 UAC 提权安装")
             return InstallExecutionResult(success=False, returncode=int(result), message="UAC 提权触发失败")
 
         try:
-            completed = subprocess.run([file_path] + silent_args, capture_output=True, text=True)
+            completed = subprocess.run([resolved] + silent_args, capture_output=True, text=True)
             return InstallExecutionResult(
                 success=completed.returncode == 0,
                 returncode=completed.returncode,

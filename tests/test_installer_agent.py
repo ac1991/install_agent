@@ -28,30 +28,30 @@ class InstallerAgentTestCase(unittest.TestCase):
         self.assertEqual(result.code, ErrorCodes.INSTALLER_PACKAGE_NOT_FOUND)
 
     def test_execute_openclaw_uses_fallback_strategy(self):
-        """OpenClaw 找不到安装包时应触发包管理器回退安装。"""
+        """OpenClaw 找不到安装包时应通过 ProviderRegistry 回退安装。"""
         self.agent.locator.find_package_info = Mock(return_value=None)
-        self.agent.executor.run_command = Mock(side_effect=[
-            CommandResult(True, "added 1 package", "", 0),
-            CommandResult(True, "openclaw 1.0.0", "", 0)
-        ])
+        self.agent.registry.install_with_fallback = Mock(
+            return_value=AgentExecutionResult(ok=True, code=ErrorCodes.INSTALLER_VERIFIED, message="npm 安装成功")
+        )
 
         result = self.agent.execute("openclaw")
 
         self.assertTrue(result.ok)
         self.assertEqual(result.code, ErrorCodes.INSTALLER_VERIFIED)
+        self.agent.registry.install_with_fallback.assert_called_once()
 
     def test_execute_openclaw_fallback_verify_failed(self):
-        """OpenClaw 回退安装成功但验证失败时应返回对应错误码。"""
+        """ProviderRegistry 回退安装失败且搜索重试也无结果时应返回 PACKAGE_NOT_FOUND。"""
         self.agent.locator.find_package_info = Mock(return_value=None)
-        self.agent.executor.run_command = Mock(side_effect=[
-            CommandResult(True, "added 1 package", "", 0),
-            CommandResult(False, "", "'openclaw' is not recognized", 1)
-        ])
+        self.agent.locator.search_package_info = Mock(return_value=None)
+        self.agent.registry.install_with_fallback = Mock(
+            return_value=AgentExecutionResult(ok=False, code=ErrorCodes.INSTALLER_PACKAGE_MANAGER_FAILED, message="所有包管理器均安装失败")
+        )
 
         result = self.agent.execute("openclaw")
 
         self.assertFalse(result.ok)
-        self.assertEqual(result.code, ErrorCodes.INSTALLER_PACKAGE_MANAGER_VERIFY_FAILED)
+        self.assertEqual(result.code, ErrorCodes.INSTALLER_PACKAGE_NOT_FOUND)
 
     def test_execute_retries_via_llm_when_package_not_found(self):
         """主链路未定位到安装包时应通过LLM候选包名重试安装。"""

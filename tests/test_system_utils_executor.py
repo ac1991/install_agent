@@ -45,7 +45,7 @@ class LocalCommandExecutorTestCase(unittest.TestCase):
 
         self.assertTrue(result.success)
         called_args = mock_run.call_args.args[0]
-        self.assertEqual(called_args, "node -v")
+        self.assertEqual(called_args, ["node", "-v"])
 
     @patch("tools.system_utils.subprocess.run")
     def test_run_command_and_get_output_backward_compatible(self, mock_run):

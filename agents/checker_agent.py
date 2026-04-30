@@ -106,7 +106,7 @@ class CheckerAgent:
         """验证环境变量是否生效，可选校验命中路径是否包含预期目录。"""
         log_event("CheckerAgent", "env_verify_started", command_name=command_name, expected_path=expected_path)
         check_cmd = f"where {command_name}"
-        result = self.executor.run_command(check_cmd)
+        result = self.executor.run_command(check_cmd, use_shell=True)
         if result.success and result.stdout:
             first_hit = result.stdout.splitlines()[0]
             if expected_path and expected_path.lower() not in first_hit.lower():
